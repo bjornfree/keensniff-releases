@@ -221,24 +221,37 @@ emergency_rollback() {
 
 # --- Проверка стабильности роутера и KeenSniff после старта ---
 verify_and_guard() {
-    info "Запуск демона и контроль стабильности роутера (20 сек)..."
+    cpu_cores=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)
+    [ "$cpu_cores" -ge 1 ] 2>/dev/null || cpu_cores=1
+    mem_total_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)
+    [ -n "$mem_total_kb" ] || mem_total_kb=0
+
+    max_attempts=10
+    poll_interval=2
+    if [ "$cpu_cores" -le 1 ] || { [ "$mem_total_kb" -gt 0 ] && [ "$mem_total_kb" -lt 262144 ]; }; then
+        max_attempts=20
+        poll_interval=3
+    fi
+    wait_budget=$((max_attempts * poll_interval))
+    info "Запуск демона и контроль стабильности роутера (до ${wait_budget} сек, CPU=${cpu_cores}, RAM=$((mem_total_kb / 1024)) МБ)..."
     
     started_at=$(date +%s)
     attempts=0
-    max_attempts=10
     
     while [ "$attempts" -lt "$max_attempts" ]; do
         attempts=$((attempts + 1))
-        sleep 2
+        sleep "$poll_interval"
         
         # 1. Проверяем, что ядро NDM живо
         if [ ! -S /var/run/ndm.core.socket ]; then
             emergency_rollback "Сокет ядра Keenetic (/var/run/ndm.core.socket) перестал отвечать"
         fi
         
-        # 2. Проверяем, что веб-морда роутера открывается
-        if ! probe_keenetic_web; then
-            emergency_rollback "Веб-интерфейс Keenetic перестал отвечать на запросы (порт 80)"
+        # 2. Проверяем веб-интерфейс роутера (не чаще раза в два цикла на слабых роутерах)
+        if [ "$attempts" -eq 1 ] || [ $((attempts % 2)) -eq 0 ]; then
+            if ! probe_keenetic_web; then
+                emergency_rollback "Веб-интерфейс Keenetic перестал отвечать на запросы (порт 80)"
+            fi
         fi
         
         # 3. Проверяем, что свободная память не упала ниже критического порога (8 МБ)
@@ -247,18 +260,22 @@ verify_and_guard() {
             emergency_rollback "Критический дефицит RAM ($((curr_avail / 1024)) МБ свободно), угроза сбоя роутера"
         fi
         
+        # 4. Проверяем здоровье самого KeenSniff (200 OK = готов, 503 = cold startup ещё идёт)
+        http_code=$(curl -sS -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/healthz 2>/dev/null || echo 000)
         elapsed=$(( $(date +%s) - started_at ))
-        info "Проверка $attempts/$max_attempts: прошло ${elapsed} сек, доступно $((curr_avail / 1024)) МБ RAM"
-
-        # 4. Проверяем здоровье самого KeenSniff
-        if curl -fsS -m 2 http://127.0.0.1:8080/api/healthz >/dev/null 2>&1; then
-            info "Демон KeenSniff успешно запущен и прошёл health-чек!"
+        if [ "$http_code" = "200" ]; then
+            info "Демон KeenSniff успешно запущен и прошёл health-чек (${elapsed} сек)!"
             return 0
+        fi
+        if [ "$http_code" = "503" ]; then
+            info "Проверка $attempts/$max_attempts: прошло ${elapsed} сек, KeenSniff ещё стартует (HTTP 503), доступно $((curr_avail / 1024)) МБ RAM"
+        else
+            info "Проверка $attempts/$max_attempts: прошло ${elapsed} сек, ожидание /api/healthz (HTTP ${http_code}), доступно $((curr_avail / 1024)) МБ RAM"
         fi
     done
     
     elapsed=$(( $(date +%s) - started_at ))
-    emergency_rollback "KeenSniff не ответил на health-чек за ${elapsed} секунд ($max_attempts проверок)"
+    emergency_rollback "KeenSniff не ответил на health-чек (HTTP 200) за ${elapsed} секунд ($max_attempts проверок)"
 }
 
 # --- Создание скрипта штатного удаления ---
@@ -267,10 +284,11 @@ create_uninstall_script() {
 #!/bin/sh
 set -e
 echo "[keensniff] Остановка службы..."
+/opt/etc/init.d/S98keensniff-cloud stop 2>/dev/null || true
 /opt/etc/init.d/S99sniffer-go stop 2>/dev/null || true
 killall -9 keensniff 2>/dev/null || true
 echo "[keensniff] Удаление автозапуска и файлов..."
-rm -f /opt/etc/init.d/S99sniffer-go
+rm -f /opt/etc/init.d/S99sniffer-go /opt/etc/init.d/S98keensniff-cloud /opt/etc/keensniff-cloud.token
 rm -rf /opt/keensniff-go
 echo "[keensniff] KeenSniff успешно удалён."
 EOF
@@ -284,8 +302,9 @@ main() {
             sh "$ROOT/uninstall.sh"
             exit 0
         fi
+        /opt/etc/init.d/S98keensniff-cloud stop 2>/dev/null || true
         "$INIT" stop 2>/dev/null || true
-        rm -f "$INIT"
+        rm -f "$INIT" /opt/etc/init.d/S98keensniff-cloud /opt/etc/keensniff-cloud.token
         rm -rf "$ROOT"
         info "KeenSniff удалён."
         exit 0
@@ -347,21 +366,34 @@ main() {
     if [ ! -f "$ROOT/config.json" ]; then
         info "Генерация конфигурации под роутер..."
         prepare_bootstrap_seed
+        # The importer requires its input tree to be separate from the Go root.
+        IMPORT_SEED="$TMP_STAGE/bootstrap"
+        cp -R "$SEED" "$IMPORT_SEED"
+        IMPORT_CONFIG="$ROOT/.config-import.$$"
         # Список рекламы указан, но выключен: включается вручную во вкладке «Реклама».
         echo '{"provider_dns_servers": ["77.88.8.8", "9.9.9.9"], "tunnel_dns_servers": ["9.9.9.9", "8.8.8.8"], "subscriptions": [{"url": "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/light.txt", "kind": "blocklist", "enabled": false}]}' > "$ROOT/state/dns/config.json"
 
-        if [ -x "$ROOT/bin/import-config" ]; then
-            env -u LD_LIBRARY_PATH -u LD_PRELOAD "$ROOT/bin/import-config" -legacy-dir "$SEED" -source-dir "$ROOT" -root "$ROOT" \
-                -discover -lan "$LAN_CIDR" -listen 0.0.0.0:8080 -output "$ROOT/config.json" >/dev/null 2>&1 || true
-        fi
+        [ -x "$ROOT/bin/import-config" ] || die "В пакете отсутствует генератор конфигурации."
+        env -u LD_LIBRARY_PATH -u LD_PRELOAD "$ROOT/bin/import-config" -legacy-dir "$IMPORT_SEED" -source-dir "$ROOT" -root "$ROOT" \
+            -discover -lan "$LAN_CIDR" -listen 0.0.0.0:8080 -output "$IMPORT_CONFIG" >/dev/null \
+            || die "Не удалось создать конфигурацию KeenSniff."
+        [ -s "$IMPORT_CONFIG" ] || die "Генератор вернул пустую конфигурацию KeenSniff."
 
-        # Если import-config создал конфиг, активируем его
-        if [ -f "$ROOT/config.json" ]; then
-            sed -i \
-                -e "s#\"registry\": \".*\"#\"registry\": \"$ROOT/state/routing_policies.json\"#" \
-                -e "s#\"apply_routes\": false,#\"apply_routes\": true,\n  \"dns_listen\": \"$LAN_IP:5300\",\n  \"dns_config\": \"$ROOT/state/dns/config.json\",\n  \"dns_cache_dir\": \"$ROOT/state/dns/cache\",\n  \"dns_intercept\": true,\n  \"dns_destination\": \"$LAN_IP\",#" \
-                "$ROOT/config.json" 2>/dev/null || true
-        fi
+        sed \
+            -e "s#\"legacy_dir\": \".*\"#\"legacy_dir\": \"$SEED\"#" \
+            -e "s#\"registry\": \".*\"#\"registry\": \"$ROOT/state/routing_policies.json\"#" \
+            -e "s#\"apply_routes\": false,#\"apply_routes\": true,\n  \"dns_listen\": \"$LAN_IP:5300\",\n  \"dns_config\": \"$ROOT/state/dns/config.json\",\n  \"dns_cache_dir\": \"$ROOT/state/dns/cache\",\n  \"dns_intercept\": true,\n  \"dns_destination\": \"$LAN_IP\",#" \
+            "$IMPORT_CONFIG" > "$TMP_STAGE/config.final.json"
+        rm -f "$IMPORT_CONFIG"
+        chmod 600 "$TMP_STAGE/config.final.json"
+        mv "$TMP_STAGE/config.final.json" "$ROOT/config.json"
+    fi
+
+    if [ -x "$PKG_SRC/bin/cloud-maintenance" ] && [ -f "$PKG_SRC/cloud-maintenance-init.sh" ]; then
+        cp "$PKG_SRC/bin/cloud-maintenance" "$ROOT/bin/cloud-maintenance.new.$$" &&
+            chmod 755 "$ROOT/bin/cloud-maintenance.new.$$" &&
+            mv -f "$ROOT/bin/cloud-maintenance.new.$$" "$ROOT/bin/cloud-maintenance"
+        cp "$PKG_SRC/cloud-maintenance-init.sh" "$ROOT/cloud-maintenance-init.sh"
     fi
 
     # Установка init-скрипта
@@ -370,7 +402,10 @@ main() {
     fi
 
     # Запуск и строгий контроль стабильности роутера
-    "$INIT" restart >/dev/null 2>&1 || "$INIT" start >/dev/null 2>&1 || true
+    if ! "$INIT" restart; then
+        tail -n 25 /var/log/sniffer.log >&2 2>/dev/null || true
+        emergency_rollback "Не удалось запустить службу KeenSniff"
+    fi
     
     verify_and_guard
 
