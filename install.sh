@@ -24,9 +24,24 @@ MIRROR_URL="https://raw.githubusercontent.com/${REPO}/downloads"
 # Stage on the Entware drive: /tmp is RAM-backed on Keenetic.
 TMP_STAGE="/opt/tmp/keensniff-install-$$"
 
-info()  { printf "\033[1;32m[+]\033[0m %s\n" "$1" >&2; }
-warn()  { printf "\033[1;33m[!]\033[0m %s\n" "$1" >&2; }
-error() { printf "\033[1;31m[-]\033[0m %s\n" "$1" >&2; }
+if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
+    C_GREEN='\033[1;32m'
+    C_BLUE='\033[1;34m'
+    C_YELLOW='\033[1;33m'
+    C_RED='\033[1;31m'
+    C_DIM='\033[2m'
+    C_BOLD='\033[1m'
+    C_RESET='\033[0m'
+else
+    C_GREEN='' C_BLUE='' C_YELLOW='' C_RED='' C_DIM='' C_BOLD='' C_RESET=''
+fi
+
+step()  { printf "${C_BLUE}•${C_RESET} %s\n" "$1" >&2; }
+ok()    { printf "${C_GREEN}✓${C_RESET} %s\n" "$1" >&2; }
+info()  { ok "$1"; }
+warn()  { printf "${C_YELLOW}!${C_RESET} %s\n" "$1" >&2; }
+error() { printf "${C_RED}✕${C_RESET} %s\n" "$1" >&2; }
+rule()  { printf "${C_DIM}────────────────────────────────────────${C_RESET}\n" >&2; }
 die()   { error "$1"; exit 1; }
 
 # Keep helper scratch files on the drive and remove staging on every shell exit.
@@ -90,7 +105,7 @@ get_avail_mem_kb() {
 
 # --- Проверка ресурсов до начала установки ---
 check_resources_pre() {
-    info "Проверка окружения и ресурсов роутера..."
+    step "Проверка окружения и ресурсов роутера…"
     [ -d /opt ] || die "Каталог /opt не найден. Установите OPKG (Entware) через веб-интерфейс Keenetic."
 
     mem_total=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
@@ -101,14 +116,14 @@ check_resources_pre() {
     if [ "$mem_avail" -lt 15000 ]; then
         die "Критически мало свободной памяти: доступно всего $((mem_avail / 1024)) МБ. Установка отменена для безопасности роутера."
     elif [ "$mem_avail" -lt 30000 ]; then
-        warn "Свободной памяти мало ($((mem_avail / 1024)) МБ), установка продолжится с контролем доступной памяти."
+        warn "Свободной памяти мало ($((mem_avail / 1024)) МБ), установка продолжится с контролем памяти."
     else
-        info "Память: всего $((mem_total / 1024)) МБ, доступно $((mem_avail / 1024)) МБ — ресурсов достаточно."
+        ok "Память: свободно $((mem_avail / 1024)) из $((mem_total / 1024)) МБ"
     fi
 
     disk_free=$(df -k /opt 2>/dev/null | awk 'NR==2{print $4}')
     [ "${disk_free:-0}" -ge 65000 ] || die "Недостаточно свободного места в /opt ($((disk_free / 1024)) МБ, требуется от 65 МБ с учётом распаковки)."
-    info "Свободно на диске в /opt: $((disk_free / 1024)) МБ."
+    ok "Свободно на диске в /opt: $((disk_free / 1024)) МБ"
 }
 
 # --- Скачивание пакета ---
@@ -164,20 +179,20 @@ fetch_package() {
     dest="$TMP_STAGE/$tarball_name"
     mkdir -p "$TMP_STAGE"
 
-    info "Скачиваю пакет для архитектуры $arch..."
+    step "Скачивание пакета для архитектуры $arch…"
     if fetch_from_sources "$tarball_name" "$dest"; then
-        info "Пакет скачан и проверен."
+        ok "Пакет скачан и проверен"
         echo "$dest"
         return 0
     fi
 
     # busybox wget may lack HTTPS: install curl and try once more.
     if ! command -v curl >/dev/null 2>&1 && command -v opkg >/dev/null 2>&1; then
-        warn "Скачивание не удалось, устанавливаю curl через opkg..."
+        warn "Скачивание не удалось, устанавливаю curl через opkg…"
         opkg update >/dev/null 2>&1 || true
         opkg install curl >/dev/null 2>&1 || true
         if command -v curl >/dev/null 2>&1 && fetch_from_sources "$tarball_name" "$dest"; then
-            info "Пакет скачан и проверен."
+            ok "Пакет скачан и проверен"
             echo "$dest"
             return 0
         fi
@@ -199,23 +214,22 @@ probe_keenetic_web() {
 # --- Экстренное самоудаление при сбое ресурсов или веб-интерфейса ---
 emergency_rollback() {
     reason="$1"
-    echo ""
-    error "================================================================="
-    error "  СБОЙ БЕЗОПАСНОСТИ: $reason"
-    error "  ВНИМАНИЕ: Запущено экстренное автоматическое удаление KeenSniff!"
-    error "================================================================="
-    echo ""
+    echo "" >&2
+    rule
+    error "Сбой безопасности: $reason"
+    warn "Запущено экстренное автоматическое удаление KeenSniff"
+    rule
 
-    warn "Останавливаем службу KeenSniff..."
+    step "Остановка службы KeenSniff…"
     "$INIT" stop 2>/dev/null || true
     killall -9 keensniff 2>/dev/null || true
 
-    warn "Удаляем установленные файлы..."
+    step "Удаление установленных файлов…"
     rm -f "$INIT"
     rm -rf "$ROOT"
     rm -rf "$TMP_STAGE"
 
-    info "Роутер возвращён в исходное состояние, веб-интерфейс Keenetic сохранён."
+    ok "Роутер возвращён в исходное состояние, веб-интерфейс Keenetic сохранён"
     exit 1
 }
 
@@ -233,7 +247,7 @@ verify_and_guard() {
         poll_interval=3
     fi
     wait_budget=$((max_attempts * poll_interval))
-    info "Запуск демона и контроль стабильности роутера (до ${wait_budget} сек, CPU=${cpu_cores}, RAM=$((mem_total_kb / 1024)) МБ)..."
+    step "Запуск службы и проверка стабильности (до ${wait_budget} сек, CPU=${cpu_cores}, RAM=$((mem_total_kb / 1024)) МБ)…"
     
     started_at=$(date +%s)
     attempts=0
@@ -264,13 +278,13 @@ verify_and_guard() {
         http_code=$(curl -sS -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/healthz 2>/dev/null || echo 000)
         elapsed=$(( $(date +%s) - started_at ))
         if [ "$http_code" = "200" ]; then
-            info "Демон KeenSniff успешно запущен и прошёл health-чек (${elapsed} сек)!"
+            ok "Служба KeenSniff запущена и прошла health-чек (${elapsed} сек)"
             return 0
         fi
         if [ "$http_code" = "503" ]; then
-            info "Проверка $attempts/$max_attempts: прошло ${elapsed} сек, KeenSniff ещё стартует (HTTP 503), доступно $((curr_avail / 1024)) МБ RAM"
+            step "Проверка $attempts/$max_attempts (${elapsed} сек): служба стартует (HTTP 503), свободно $((curr_avail / 1024)) МБ RAM"
         else
-            info "Проверка $attempts/$max_attempts: прошло ${elapsed} сек, ожидание /api/healthz (HTTP ${http_code}), доступно $((curr_avail / 1024)) МБ RAM"
+            step "Проверка $attempts/$max_attempts (${elapsed} сек): ожидание панели (HTTP ${http_code}), свободно $((curr_avail / 1024)) МБ RAM"
         fi
     done
     
@@ -310,14 +324,12 @@ main() {
         exit 0
     fi
 
-    echo ""
-    info "=========================================="
-    info "      Установка KeenSniff (Go)"
-    info "=========================================="
-    echo ""
+    echo "" >&2
+    printf "${C_BOLD}KeenSniff (Go) — установка${C_RESET}\n" >&2
+    rule
 
     ARCH=$(detect_arch) || die "Не удалось определить архитектуру CPU роутера."
-    info "Архитектура процессора: $ARCH"
+    ok "Архитектура процессора: $ARCH"
 
     check_resources_pre
     prepare_staging
@@ -329,19 +341,20 @@ main() {
 
     # Если уже стояла старая Python-версия, останавливаем её
     if [ -x /opt/etc/init.d/S99sniffer ]; then
-        info "Обнаружена предыдущая Python-версия. Останавливаем..."
+        step "Остановка предыдущей Python-версии…"
         /opt/etc/init.d/S99sniffer stop 2>/dev/null || true
         chmod -x /opt/etc/init.d/S99sniffer 2>/dev/null || true
+        ok "Предыдущая Python-версия остановлена"
     fi
 
     TARBALL=$(fetch_package "$ARCH")
-    
-    info "Распаковка пакета..."
+
+    step "Распаковка и проверка пакета…"
     EXTRACT_DIR="$TMP_STAGE/extract"
     mkdir -p "$EXTRACT_DIR"
     tar -xzf "$TARBALL" -C "$EXTRACT_DIR"
     rm -f "$TARBALL"
-    
+
     PKG_SRC=$(ls -d "$EXTRACT_DIR"/keensniff-go-* 2>/dev/null | head -n 1 || true)
     [ -n "$PKG_SRC" ] && [ -d "$PKG_SRC" ] || die "Некорректная структура архива."
 
@@ -349,22 +362,24 @@ main() {
     if ! "$PKG_SRC/bin/keensniff" -h >/dev/null 2>&1; then
         emergency_rollback "Бинарник не запускается на этом процессоре (несовместимая архитектура)"
     fi
+    ok "Пакет распакован и совместим с роутером"
 
-    info "Копирование файлов в $ROOT..."
+    step "Установка файлов в $ROOT…"
     mkdir -p "$ROOT/bin" "$ROOT/state" "$ROOT/state/dns/cache"
     cp "$PKG_SRC/bin/keensniff" "$ROOT/bin/keensniff" && chmod 755 "$ROOT/bin/keensniff"
     [ ! -f "$PKG_SRC/bin/import-config" ] || { cp "$PKG_SRC/bin/import-config" "$ROOT/bin/import-config" && chmod 755 "$ROOT/bin/import-config"; }
-    
+
     rm -rf "$ROOT/static"
     cp -R "$PKG_SRC/static" "$ROOT/static"
     [ ! -f "$PKG_SRC/VERSION" ] || cp "$PKG_SRC/VERSION" "$ROOT/VERSION"
     [ ! -f "$PKG_SRC/update.sh" ] || { cp "$PKG_SRC/update.sh" "$ROOT/update.sh" && chmod 755 "$ROOT/update.sh"; }
 
     create_uninstall_script
+    ok "Файлы установлены"
 
     # Генерация config.json при чистой установке
     if [ ! -f "$ROOT/config.json" ]; then
-        info "Генерация конфигурации под роутер..."
+        step "Генерация конфигурации под роутер…"
         prepare_bootstrap_seed
         # The importer requires its input tree to be separate from the Go root.
         IMPORT_SEED="$TMP_STAGE/bootstrap"
@@ -387,6 +402,7 @@ main() {
         rm -f "$IMPORT_CONFIG"
         chmod 600 "$TMP_STAGE/config.final.json"
         mv "$TMP_STAGE/config.final.json" "$ROOT/config.json"
+        ok "Конфигурация создана"
     fi
 
     if [ -x "$PKG_SRC/bin/cloud-maintenance" ] && [ -f "$PKG_SRC/cloud-maintenance-init.sh" ]; then
@@ -412,15 +428,13 @@ main() {
     # Очистка временных файлов
     rm -rf "$TMP_STAGE"
 
-    echo ""
-    info "============================================================"
-    info "  KeenSniff успешно установлен и стабильно работает!"
-    info "  Веб-интерфейс: http://${LAN_IP}:8080"
-    info ""
-    info "  Команда удаления (при необходимости):"
-    info "    sh $ROOT/uninstall.sh"
-    info "============================================================"
-    echo ""
+    echo "" >&2
+    rule
+    ok "KeenSniff успешно установлен и работает"
+    ok "Веб-интерфейс: http://${LAN_IP}:8080"
+    printf "${C_DIM}Удаление: sh %s/uninstall.sh${C_RESET}\n" "$ROOT" >&2
+    rule
+    echo "" >&2
 }
 
 main "$@"
