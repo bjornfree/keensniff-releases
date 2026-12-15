@@ -138,7 +138,13 @@ fetch_resume() {
         if command -v curl >/dev/null 2>&1; then
             curl -fSL --connect-timeout 15 --speed-limit 1024 --speed-time 45 -C - "$url" -o "$out" 2>/dev/null && [ -s "$out" ] && return 0
         elif command -v wget >/dev/null 2>&1; then
-            wget -q -c -T 45 -O "$out" "$url" 2>/dev/null && [ -s "$out" ] && return 0
+            # Some Entware builds lack wget -T. Bound each resumable attempt externally.
+            if command -v timeout >/dev/null 2>&1; then
+                set -- timeout 180 wget -q -c
+            else
+                set -- wget -q -c -T 45
+            fi
+            "$@" -O "$out" "$url" 2>/dev/null && [ -s "$out" ] && return 0
         else
             return 1
         fi
@@ -147,16 +153,16 @@ fetch_resume() {
     return 1
 }
 
-# Checks the archive against the .sha256 published next to it. Without
-# sha256sum or a reachable checksum file, tar's gzip CRC is the remaining check.
+# Require the checksum from the same source before accepting a download.
 verify_sha256() {
     local file="$1" sum_url="$2" want got
-    command -v sha256sum >/dev/null 2>&1 || return 0
-    fetch_resume "$sum_url" "$file.sha256" || return 0
+    command -v sha256sum >/dev/null 2>&1 || return 1
+    fetch_resume "$sum_url" "$file.sha256" || return 1
     want=$(awk '{print $1; exit}' "$file.sha256")
-    got=$(sha256sum "$file" | awk '{print $1}')
     rm -f "$file.sha256"
-    [ -n "$want" ] && [ "$want" = "$got" ]
+    [ "${#want}" -eq 64 ] || return 1
+    got=$(sha256sum "$file") || return 1
+    [ "$want" = "${got%% *}" ]
 }
 
 # Tries each source in order: GitHub Releases, then the mirror branch.
@@ -179,7 +185,7 @@ fetch_package() {
     dest="$TMP_STAGE/$tarball_name"
     mkdir -p "$TMP_STAGE"
 
-    step "Скачивание пакета для архитектуры $arch…"
+    step "Скачивание пакета для архитектуры ${arch}…"
     if fetch_from_sources "$tarball_name" "$dest"; then
         ok "Пакет скачан и проверен"
         echo "$dest"
@@ -198,7 +204,7 @@ fetch_package() {
         fi
     fi
 
-    die "Не удалось скачать архив $tarball_name. Проверьте интернет-соединение."
+    die "Не удалось скачать или проверить $tarball_name. Проверьте соединение и наличие sha256sum."
 }
 
 # --- Проверка ответа веб-сервера роутера ---
@@ -206,7 +212,12 @@ probe_keenetic_web() {
     if command -v curl >/dev/null 2>&1; then
         curl -sI -m 2 http://127.0.0.1:80 >/dev/null 2>&1 || curl -sI -m 2 "http://${LAN_IP}:80" >/dev/null 2>&1 && return 0
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -T 2 -O /dev/null http://127.0.0.1:80 2>/dev/null || wget -q -T 2 -O /dev/null "http://${LAN_IP}:80" 2>/dev/null && return 0
+        if command -v timeout >/dev/null 2>&1; then
+            set -- timeout 2 wget -q
+        else
+            set -- wget -q -T 2
+        fi
+        "$@" -O /dev/null http://127.0.0.1:80 2>/dev/null || "$@" -O /dev/null "http://${LAN_IP}:80" 2>/dev/null && return 0
     fi
     test -S /var/run/ndm.core.socket
 }
@@ -364,7 +375,7 @@ main() {
     fi
     ok "Пакет распакован и совместим с роутером"
 
-    step "Установка файлов в $ROOT…"
+    step "Установка файлов в ${ROOT}…"
     mkdir -p "$ROOT/bin" "$ROOT/state" "$ROOT/state/dns/cache"
     cp "$PKG_SRC/bin/keensniff" "$ROOT/bin/keensniff" && chmod 755 "$ROOT/bin/keensniff"
     [ ! -f "$PKG_SRC/bin/import-config" ] || { cp "$PKG_SRC/bin/import-config" "$ROOT/bin/import-config" && chmod 755 "$ROOT/bin/import-config"; }
